@@ -350,7 +350,7 @@ impl Readback {
 
     fn assert_pixel(&self, left: u32, top: u32, working_rgb: [f32; 3]) {
         let mut expected = [working_rgb[0], working_rgb[1], working_rgb[2], 1.0];
-        if self.format.has_srgb_suffix() {
+        if self.format.is_srgb() {
             for component in &mut expected[..3] {
                 *component = encode_srgb(*component);
             }
@@ -581,7 +581,7 @@ fn host_records_linear_srgb_and_preserves_the_legacy_default() -> Result<()> {
         result.assert_pixel(8, 22, over(foreground, 0.5, background));
         result.assert_pixel(24, 22, gray);
         result.assert_pixel(8, 38, over(foreground, 128.0 / 255.0, background));
-        if mode == WgpuSceneColorSpace::LinearSrgb && result.format.has_srgb_suffix() {
+        if mode == WgpuSceneColorSpace::LinearSrgb && result.format.is_srgb() {
             for (left, value) in [(52, 6.0 / 255.0), (68, 8.0 / 255.0)] {
                 let expected = [decode_srgb(value); 3];
                 result.assert_pixel(left, 38, expected);
@@ -643,7 +643,7 @@ fn host_records_linear_srgb_and_preserves_the_legacy_default() -> Result<()> {
                     BACKGROUND.map(decode_srgb),
                 );
                 for channel in 0..3 {
-                    let expected = if result.format.has_srgb_suffix() {
+                    let expected = if result.format.is_srgb() {
                         encode_srgb(expected[channel])
                     } else {
                         expected[channel]

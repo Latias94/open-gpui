@@ -299,7 +299,6 @@ fn host_records_two_gpui_scenes_and_retains_resources_through_one_submission() -
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            default_queue: wgpu::QueueDescriptor::default(),
         }),
     )?;
     let device = Arc::new(device);

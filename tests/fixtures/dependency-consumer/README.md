@@ -49,19 +49,17 @@ separate framework/renderer receipts. Run
 
 The application pins Taffy 0.15.0 and, on macOS, Core Foundation 0.10.1 to exercise
 application-owned compatible dependency choices independently of the library workspace.
-Its direct WGPU dependency selects upstream gfx-rs revision
-`cddb2f5d80dc0009b2ef6767635140cacf90a007`, matching the renderer source, and normally requests
-only `std` for the preview's API types. The pinned correction declares Rust 1.93.
+Its direct WGPU dependency pins `wgpu = "=30.0.2"` from crates.io, matching the renderer, and
+normally requests only `std` for the preview's API types.
 
 The optional `wgpu-renderer` feature also includes `open-gpui-wgpu` in the consumer graph, so the
 all-features gate compiles the actual renderer against the application's pinned WGPU source.
 Cargo unifies the renderer's WGPU feature requests with the direct dependency's features. This
 compile check does not select WGPU as the Windows platform backend. Passing public WGPU types
-between application and backend requires the same source identity; a registry version with
-the same package version is a distinct Rust type.
+between application and backend requires the same Cargo package source and version.
 
-On Windows, `gpu-allocator` 0.28 accepts Windows bindings from 0.53 through 0.62, while the
-fixed WGPU source requires 0.62. A refreshed lock can retain an older binding used elsewhere
+On Windows, `gpu-allocator` 0.28 accepts Windows bindings from 0.53 through 0.62, and
+`wgpu-hal` 30.0.2 requires 0.62. A refreshed lock can retain an older binding used elsewhere
 and fail at the DX12 allocator boundary. This consumer lock selects its already present
 Windows 0.62.2 package for that allocator, matching the framework and official target locks.
 Other dependencies retain their own binding versions. Review this edge when refreshing the

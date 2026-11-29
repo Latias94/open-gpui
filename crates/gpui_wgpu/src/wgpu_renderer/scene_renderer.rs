@@ -93,16 +93,6 @@ impl WgpuSceneRenderer {
                 "storage buffers per stage",
             ),
             (
-                limits.max_storage_buffers_in_vertex_stage,
-                4,
-                "vertex storage buffers",
-            ),
-            (
-                limits.max_storage_buffers_in_fragment_stage,
-                4,
-                "fragment storage buffers",
-            ),
-            (
                 limits.max_sampled_textures_per_shader_stage,
                 2,
                 "sampled textures per stage",

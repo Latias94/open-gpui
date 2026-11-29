@@ -31,7 +31,7 @@ open_gpui_wgpu = { package = "open-gpui-wgpu", path = "../../../crates/gpui_wgpu
 
 # Application-owned layout pin and renderer source exercise standalone dependency resolution.
 taffy = "=0.15.0"
-wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "cddb2f5d80dc0009b2ef6767635140cacf90a007", default-features = false, features = ["std"] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 anyhow = "1.0"

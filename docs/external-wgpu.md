@@ -15,11 +15,10 @@ deferred delivery paths; their scoped qualification and remaining platform limit
 | Delayed Scene delivery | `PlatformFrameDeliveryMode::Deferred`, `draw_with_submission` | Original Window retains one prepared candidate and its submitted publications; application completes the exact original token after actual submission. |
 | Logical root without a native window | `HostedSurface`, `App::open_surface` | Application drives geometry, directed input, frame demand and renderer delivery; framework retains the original root lifecycle. See scoped qualification. |
 
-Use the workspace's exact WGPU source and compatible package requirements. A matching Rust type is
-necessary; supplying the same original device is an additional requirement. Never reinterpret
-handles from another WGPU source or device. Open-GPUI creates no device or device-wide callback
-for the recording interface. The application selects its device features/limits before construction;
-the renderer validates its documented requirements against the enabled device.
+Use the workspace's exact crates.io `wgpu = "=30.0.2"` dependency. Pass the original device and
+queue to keep all GPU handles on the owning device. Open-GPUI creates no device or device-wide
+callback for the recording interface. The application selects its device features and limits
+before construction. The renderer validates its requirements against the enabled device.
 
 ## Use a shared device with native windows
 

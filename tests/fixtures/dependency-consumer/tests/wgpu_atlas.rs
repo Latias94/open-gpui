@@ -31,7 +31,6 @@ fn application_owned_device_uploads_and_releases_a_leased_backend_atlas() {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            default_queue: wgpu::QueueDescriptor::default(),
         }),
     )
     .expect("the application must create its own device and queue");

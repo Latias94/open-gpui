@@ -356,7 +356,7 @@ fn validate_descriptor(
         "imported image region must be nonempty and contained in the selected mip"
     );
     ensure!(
-        !format.has_srgb_suffix() || descriptor.transfer == ImageTextureTransfer::Srgb,
+        !format.is_srgb() || descriptor.transfer == ImageTextureTransfer::Srgb,
         "sRGB texture formats require sRGB stored RGB"
     );
     ensure!(
@@ -368,7 +368,7 @@ fn validate_descriptor(
         mip_size,
         region,
         transfer: descriptor.transfer,
-        sampled_transfer: if format.has_srgb_suffix() {
+        sampled_transfer: if format.is_srgb() {
             ImageTextureTransfer::Linear
         } else {
             descriptor.transfer
@@ -632,7 +632,7 @@ mod tests {
             if format == wgpu::TextureFormat::Rgba16Float {
                 source.transfer = ImageTextureTransfer::Linear;
             }
-            let expected = if format.has_srgb_suffix() {
+            let expected = if format.is_srgb() {
                 ImageTextureTransfer::Linear
             } else {
                 source.transfer

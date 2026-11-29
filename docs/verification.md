@@ -35,6 +35,21 @@ The records below describe the revisions at which each suite ran. The retired br
 benchmark, legacy docking and UI component source and test commands are available at
 `legacy/v0-pre-slim`.
 
+## November 29 crates.io WGPU 30.0.2
+
+The framework and its ordinary consumers select the crates.io `wgpu` 30.0.2 package. The Nara
+editor workspace checks and the shared Nara/Open-GPUI viewport passed on Windows with an RTX
+4090. The viewport smoke used DX12 and Vulkan and verified two native windows, resizing, paused
+refresh, and no new Nara buffers or textures during 120 sampled frames per backend.
+The locked all-feature WGPU library and external scene suite passed 139 tests on Windows.
+
+The ordinary consumer's `native_wgpu_renderer_initializes_shares_resumes_and_retires_real_surfaces`
+passed on Vulkan. The two separate probes that drop a raw `wgpu::Surface` while a
+`SurfaceTexture` is still live reproduced the upstream `SwapchainAcquireSemaphore` panic in
+the 30.0.2 release. Applications managing their own surfaces must present or drop each
+acquired frame before destroying its surface. The native Open-GPUI renderer owns the acquired
+frame and completes that lifetime within its draw operation.
+
 ## November 25 Phase 2 shared WGPU and platform consolidation
 
 `open-gpui-platform` now contains the Windows, macOS, and Linux/FreeBSD native services. The
