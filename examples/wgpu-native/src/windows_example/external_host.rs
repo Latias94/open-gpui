@@ -28,7 +28,7 @@ use windows::{
 };
 
 const HOST_MESSAGE: u32 = WM_APP + 0x217;
-const HOST_INPUT_FENCE: u32 = WM_APP + 0x218;
+const HOST_SMOKE_FENCE: u32 = WM_APP + 0x218;
 const HOST_LOGICAL_WAKE: u32 = WM_APP + 0x219;
 const HOST_TIMER: usize = 0x4e47;
 const HOST_SENTINEL: u64 = 0x4e41_5241_484f_5354;
@@ -41,7 +41,7 @@ struct HostWindow {
     sentinel: u64,
     private_messages: Cell<u32>,
     last_private: Cell<usize>,
-    last_input_fence: Cell<usize>,
+    last_smoke_fence: Cell<usize>,
     timer_ticks: Cell<u32>,
     close_requested: Cell<bool>,
     ending_loop: Cell<bool>,
@@ -70,7 +70,7 @@ impl HostWindow {
             sentinel: HOST_SENTINEL,
             private_messages: Cell::new(0),
             last_private: Cell::new(0),
-            last_input_fence: Cell::new(0),
+            last_smoke_fence: Cell::new(0),
             timer_ticks: Cell::new(0),
             close_requested: Cell::new(false),
             ending_loop: Cell::new(false),
@@ -155,12 +155,12 @@ impl HostWindow {
         Ok(())
     }
 
-    fn post_input_fence(&self, cookie: usize) -> Result<()> {
-        // SAFETY: A host-owned integer receipt follows the scripted input in the same queue.
+    fn post_smoke_fence(&self, cookie: usize) -> Result<()> {
+        // SAFETY: A host-owned integer receipt orders smoke steps in the same queue.
         unsafe {
             PostMessageW(
                 Some(self.hwnd.get()),
-                HOST_INPUT_FENCE,
+                HOST_SMOKE_FENCE,
                 WPARAM(cookie),
                 LPARAM(0),
             )
@@ -245,8 +245,8 @@ unsafe extern "system" fn host_window_proc(
                 host.last_private.set(wparam.0);
                 return LRESULT(0);
             }
-            HOST_INPUT_FENCE => {
-                host.last_input_fence.set(wparam.0);
+            HOST_SMOKE_FENCE => {
+                host.last_smoke_fence.set(wparam.0);
                 return LRESULT(0);
             }
             HOST_LOGICAL_WAKE => return LRESULT(0),

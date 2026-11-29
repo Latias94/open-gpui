@@ -6,6 +6,9 @@ use super::*;
 use open_gpui::{PlatformFrameSubmissionStatus, WindowPresentationFacts};
 
 const TEXT_PROBE: &str = "dλ🦀";
+const HIDDEN_INPUT_FENCE: usize = 1;
+const FROZEN_SOURCE_FENCE: usize = 2;
+const ROUTED_INPUT_FENCE: usize = 3;
 
 #[derive(Clone, Copy)]
 enum WithheldWindow {
@@ -27,7 +30,6 @@ enum Phase {
     HoldA {
         frame: PendingFrame,
         facts: WindowPresentationFacts,
-        tick: u32,
     },
     SubmittedA {
         frame: PendingFrame,
@@ -40,7 +42,7 @@ enum Phase {
         frame: PendingFrame,
         facts: WindowPresentationFacts,
         prefix: u64,
-        tick: u32,
+        expected_text: [String; 3],
     },
     InputRecovery,
     SubmittedInput {
@@ -189,14 +191,16 @@ impl Smoke {
                 );
                 assert_hidden_pointer(host, application, window, &frame)?;
                 smoke::post(host, WM_CHAR, WPARAM('!' as usize), LPARAM(1))?;
-                host.post_input_fence(1)?;
+                host.post_smoke_fence(HIDDEN_INPUT_FENCE)?;
                 self.phase = Phase::HiddenProbe {
                     frame,
                     tick: host.timer_ticks.get(),
                 };
             }
             Phase::HiddenProbe { frame, tick } => {
-                if host.timer_ticks.get() == tick || host.last_input_fence.get() != 1 {
+                if host.timer_ticks.get() == tick
+                    || host.last_smoke_fence.get() != HIDDEN_INPUT_FENCE
+                {
                     return Ok(());
                 }
                 assert_unpublished(facts)?;
@@ -272,18 +276,16 @@ impl Smoke {
                     .context("receiver B disappeared")?
                     .clone();
                 stage(application, window, factory, 2, px(0.), b)?;
-                self.phase = Phase::HoldA {
-                    frame,
-                    facts,
-                    tick: host.timer_ticks.get(),
-                };
+                // Cross one host queue turn. A timer would let unrelated native input
+                // invalidate A before the smoke can check the source-only update.
+                host.post_smoke_fence(FROZEN_SOURCE_FENCE)?;
+                self.phase = Phase::HoldA { frame, facts };
             }
             Phase::HoldA {
                 frame,
                 facts: previous,
-                tick,
             } => {
-                if host.timer_ticks.get() == tick {
+                if host.last_smoke_fence.get() != FROZEN_SOURCE_FENCE {
                     return Ok(());
                 }
                 assert_same_publication(previous, facts)?;
@@ -388,25 +390,27 @@ impl Smoke {
                     !candidate_button.contains(&submitted_button.center()),
                     "the submitted/candidate button probe points overlap"
                 );
+                let mut expected_text = self.receiver_texts(application)?;
+                expected_text[0].push_str(TEXT_PROBE);
                 smoke::click_at(host, application, window, submitted_button)?;
                 for unit in TEXT_PROBE.encode_utf16() {
                     smoke::post(host, WM_CHAR, WPARAM(unit as usize), LPARAM(1))?;
                 }
-                host.post_input_fence(2)?;
+                host.post_smoke_fence(ROUTED_INPUT_FENCE)?;
                 self.phase = Phase::HeldInput {
                     frame: candidate,
                     facts,
                     prefix: factory.submitted.get(),
-                    tick: host.timer_ticks.get(),
+                    expected_text,
                 };
             }
             Phase::HeldInput {
                 frame,
                 facts: previous,
                 prefix,
-                tick,
+                expected_text,
             } => {
-                if host.timer_ticks.get() == tick || host.last_input_fence.get() != 2 {
+                if host.last_smoke_fence.get() != ROUTED_INPUT_FENCE {
                     return Ok(());
                 }
                 assert_same_publication(previous, facts)?;
@@ -415,9 +419,7 @@ impl Smoke {
                     "the last-submitted native button stopped working while a candidate was pending"
                 );
                 ensure!(
-                    self.text(application, &self.input_b)? == TEXT_PROBE
-                        && self.text(application, &self.input_a)?.is_empty()
-                        && self.text(application, &self.initial_input)?.is_empty(),
+                    self.receiver_texts(application)? == expected_text,
                     "native text did not stay with the last-submitted receiver B"
                 );
                 if frame.submission.is_pending() {
@@ -794,6 +796,14 @@ impl Smoke {
             .as_ref()
             .context("the text probe receiver disappeared")?;
         Ok(application.update(|cx| input.read(cx).text.clone()))
+    }
+
+    fn receiver_texts(&self, application: &ApplicationHandle) -> Result<[String; 3]> {
+        Ok([
+            self.text(application, &self.input_b)?,
+            self.text(application, &self.input_a)?,
+            self.text(application, &self.initial_input)?,
+        ])
     }
 
     fn withhold(
