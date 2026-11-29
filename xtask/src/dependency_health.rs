@@ -21,6 +21,9 @@ const MSRV_EXCEPTIONS: &[(&str, &str)] = &[
 const ALLOWED_DUPLICATE_CRATES: &[&str] = &[
     "accesskit_consumer",
     "base64",
+    // WGPU and proptest require different minor releases of the bit-set stack.
+    "bit-set",
+    "bit-vec",
     "bitflags",
     "block2",
     "convert_case",
@@ -35,7 +38,6 @@ const ALLOWED_DUPLICATE_CRATES: &[&str] = &[
     "objc2-foundation",
     "objc2-metal",
     "objc2-quartz-core",
-    "pastey",
     "png",
     "pollster",
     "quick-error",
