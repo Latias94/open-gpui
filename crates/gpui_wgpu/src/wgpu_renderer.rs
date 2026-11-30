@@ -242,6 +242,7 @@ struct WgpuResources {
     clip_buffer: GpuData,
     globals_bind_group: wgpu::BindGroup,
     instance_buffer: GpuData,
+    instance_bindings: FxHashMap<&'static str, CachedInstanceBinding>,
     depth_texture: Option<DepthTexture>,
 }
 
@@ -253,6 +254,13 @@ struct AtlasTextureBindGroup {
 struct InstanceBinding {
     bind_group: wgpu::BindGroup,
     first_instance: u32,
+}
+
+struct CachedInstanceBinding {
+    buffer: wgpu::Buffer,
+    offset: u64,
+    size: u64,
+    binding: wgpu::BindGroup,
 }
 
 struct InstanceBindings {
@@ -920,6 +928,7 @@ impl WgpuRendererCore {
             clip_buffer,
             globals_bind_group,
             instance_buffer,
+            instance_bindings: FxHashMap::default(),
             depth_texture: None,
         };
 
@@ -2148,7 +2157,8 @@ impl WgpuRendererCore {
                 ..Default::default()
             });
             let instance_range = |range: Range<usize>| range.start as u32..range.end as u32;
-            self.draw_instances(
+            pass.set_bind_group(0, &self.resources.globals_bind_group, &[]);
+            Self::draw_instances(
                 &instance_bindings.quads,
                 &self.resources.pipelines.opaque_quads,
                 0..globals.quad_count,
@@ -2156,32 +2166,36 @@ impl WgpuRendererCore {
             );
             let mut quad_cursor = 0;
             let mut path_tile_cursor = 0;
+            let mut viewport_depth = (0.0, 1.0);
             for batch in scene.batches() {
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                let depth = if matches!(&batch, PrimitiveBatch::Quads(_)) {
                     (0.0, 1.0)
                 } else {
                     let depth = quad_depth(quad_cursor, depth_scale);
                     (depth, depth)
                 };
-                pass.set_viewport(
-                    0.0,
-                    0.0,
-                    globals.viewport_size[0],
-                    globals.viewport_size[1],
-                    minimum_depth,
-                    maximum_depth,
-                );
+                if depth != viewport_depth {
+                    pass.set_viewport(
+                        0.0,
+                        0.0,
+                        globals.viewport_size[0],
+                        globals.viewport_size[1],
+                        depth.0,
+                        depth.1,
+                    );
+                    viewport_depth = depth;
+                }
                 match batch {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
-                        self.draw_instances(
+                        Self::draw_instances(
                             &instance_bindings.quads,
                             &self.resources.pipelines.quads,
                             instance_range(range),
                             &mut pass,
                         );
                     }
-                    PrimitiveBatch::Shadows(range) => self.draw_instances(
+                    PrimitiveBatch::Shadows(range) => Self::draw_instances(
                         &instance_bindings.shadows,
                         &self.resources.pipelines.shadows,
                         instance_range(range),
@@ -2193,14 +2207,14 @@ impl WgpuRendererCore {
                             .iter()
                             .map(PaintedPath::tile_count)
                             .sum::<usize>();
-                        self.draw_instances(
+                        Self::draw_instances(
                             &instance_bindings.path_tiles.tiles,
                             &self.resources.pipelines.path_tiles,
                             instance_range(start..path_tile_cursor),
                             &mut pass,
                         );
                     }
-                    PrimitiveBatch::Underlines(range) => self.draw_instances(
+                    PrimitiveBatch::Underlines(range) => Self::draw_instances(
                         &instance_bindings.underlines,
                         &self.resources.pipelines.underlines,
                         instance_range(range),
@@ -2318,7 +2332,6 @@ impl WgpuRendererCore {
     }
 
     fn draw_instances(
-        &self,
         instances: &InstanceBinding,
         pipeline: &wgpu::RenderPipeline,
         range: Range<u32>,
@@ -2327,9 +2340,7 @@ impl WgpuRendererCore {
         if range.is_empty() {
             return;
         }
-        let resources = self.resources();
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.draw(
             0..4,
@@ -2354,7 +2365,6 @@ impl WgpuRendererCore {
             .get(&texture)
             .context("prepared scene atlas texture bind group is missing")?;
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
         pass.set_bind_group(2, &bind_group.bind_group, &[]);
         pass.draw(
@@ -2571,6 +2581,7 @@ impl WgpuRendererCore {
             self.uses_webgl_instance_data,
         )?;
         self.resources_mut().instance_buffer = data;
+        self.resources_mut().instance_bindings.clear();
         self.instance_buffer_capacity = new_capacity;
         Ok(())
     }
@@ -2638,24 +2649,50 @@ impl WgpuRendererCore {
 
     fn write_instance_binding<Instance: NoUninit>(
         &mut self,
-        label: &str,
+        label: &'static str,
         instance_offset: &mut u64,
         instances: &[Instance],
     ) -> anyhow::Result<InstanceBinding> {
         let allocation = self.write_instance_data(instance_offset, instances)?;
         let resources = &self.resources;
-        let bind_group = resources
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &resources.bind_group_layouts.instances,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: resources
-                        .instance_buffer
-                        .binding(allocation.offset, allocation.size),
-                }],
-            });
+        let data = &resources.instance_buffer;
+        let create = || {
+            resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &resources.bind_group_layouts.instances,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: data.binding(allocation.offset, allocation.size),
+                    }],
+                })
+        };
+        let bind_group = match data {
+            GpuData::Storage(buffer) => match resources.instance_bindings.get(label) {
+                Some(cached)
+                    if cached.buffer == *buffer
+                        && cached.offset == allocation.offset
+                        && cached.size == allocation.size =>
+                {
+                    cached.binding.clone()
+                }
+                _ => {
+                    let binding = create();
+                    self.resources.instance_bindings.insert(
+                        label,
+                        CachedInstanceBinding {
+                            buffer: buffer.clone(),
+                            offset: allocation.offset,
+                            size: allocation.size,
+                            binding: binding.clone(),
+                        },
+                    );
+                    binding
+                }
+            },
+            GpuData::Texture { .. } => create(),
+        };
         if let Some(uploads) = self
             .encoder_uploads
             .as_mut()
@@ -3726,6 +3763,29 @@ mod tests {
                 timeout: Some(Duration::from_secs(30)),
             })?;
         }
+        renderer.check_gpu_errors()
+    }
+
+    #[test]
+    fn instance_bindings_reuse_exact_storage_ranges_and_retire_with_the_buffer()
+    -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let core = &mut renderer.core;
+        let uniform = [7_u32; 4];
+        let mut offset = 0;
+        let original = core.write_instance_binding("test_instances", &mut offset, &uniform)?;
+        let mut offset = 0;
+        let updated = core.write_instance_binding("test_instances", &mut offset, &[3_u32; 4])?;
+        assert_eq!(original.bind_group, updated.bind_group);
+        let moved = core.write_instance_binding("test_instances", &mut offset, &uniform)?;
+        assert_ne!(original.bind_group, moved.bind_group);
+        let mut offset = 0;
+        let resized = core.write_instance_binding("test_instances", &mut offset, &[3_u32; 8])?;
+        assert_ne!(original.bind_group, resized.bind_group);
+        core.grow_instance_buffer(core.instance_buffer_capacity + 1)?;
+        let mut offset = 0;
+        let replaced = core.write_instance_binding("test_instances", &mut offset, &[3_u32; 8])?;
+        assert_ne!(resized.bind_group, replaced.bind_group);
         renderer.check_gpu_errors()
     }
 
