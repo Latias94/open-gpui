@@ -257,7 +257,9 @@ impl NativeBridge {
         if viewport.native_pointer_button_state {
             capabilities = capabilities.with(NativeHostCapability::AuthoritativeButtonState);
         }
-        if cx.display_snapshot().physical_displays().is_some() {
+        // A topology may temporarily lack exact physical bounds, for example with mixed DPI.
+        // The provider can publish a complete roster after the desktop changes.
+        if viewport.display_work_area || cx.display_snapshot().physical_displays().is_some() {
             capabilities = capabilities.with(NativeHostCapability::WorkArea);
         }
         if cx.window_capabilities().activation

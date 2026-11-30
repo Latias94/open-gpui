@@ -4,7 +4,10 @@ mod topology;
 use self::native::{MacDisplayObservation, MacNativeDisplayBatch, MacNativeDisplayRow};
 use objc2::{Message as _, rc::Retained};
 use objc2_app_kit::NSScreen;
-use open_gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, PlatformDisplaySnapshot};
+use open_gpui::{
+    Bounds, DevicePixels, DisplayId, Pixels, PlatformDisplay, PlatformDisplaySnapshot,
+    PlatformPhysicalDisplayObservation, point, size,
+};
 use smallvec::SmallVec;
 use std::{rc::Rc, sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -35,6 +38,61 @@ impl MacDisplay {
     pub(crate) fn scale_factor(self) -> f32 {
         self.scale_factor
     }
+
+    pub(super) fn physical_observation(
+        self,
+        generation: u64,
+        desktop_scale: f32,
+    ) -> Option<PlatformPhysicalDisplayObservation> {
+        if self.scale_factor != desktop_scale || !desktop_scale.is_finite() || desktop_scale <= 0.0
+        {
+            return None;
+        }
+        let scale = f64::from(desktop_scale);
+        let project = |bounds: Bounds<Pixels>| {
+            let left = f64::from(bounds.origin.x.as_f32()) * scale;
+            let top = f64::from(bounds.origin.y.as_f32()) * scale;
+            physical_bounds(
+                left,
+                top,
+                left + f64::from(bounds.size.width.as_f32()) * scale,
+                top + f64::from(bounds.size.height.as_f32()) * scale,
+            )
+        };
+        PlatformPhysicalDisplayObservation::try_new(
+            generation,
+            self.id(),
+            project(self.bounds)?,
+            project(self.visible_bounds)?,
+            desktop_scale,
+        )
+    }
+}
+
+pub(super) fn physical_bounds(
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+) -> Option<Bounds<DevicePixels>> {
+    let coordinate = |value: f64| {
+        (value.is_finite()
+            && value.fract() == 0.0
+            && value >= f64::from(i32::MIN)
+            && value <= f64::from(i32::MAX))
+        .then_some(DevicePixels(value as i32))
+    };
+    let left = coordinate(left)?;
+    let top = coordinate(top)?;
+    let width = coordinate(right)?.0.checked_sub(left.0)?;
+    let height = coordinate(bottom)?.0.checked_sub(top.0)?;
+    if width < 0 || height < 0 {
+        return None;
+    }
+    Some(Bounds::new(
+        point(left, top),
+        size(DevicePixels(width), DevicePixels(height)),
+    ))
 }
 
 impl PlatformDisplay for MacDisplay {
@@ -140,6 +198,8 @@ pub(crate) struct MacDisplayTopologySnapshot {
     generation: u64,
     displays: Arc<[MacDisplay]>,
     primary_display_id: DisplayId,
+    desktop_scale: Option<f32>,
+    physical_displays: Option<Arc<[PlatformPhysicalDisplayObservation]>>,
 }
 
 impl PartialEq for MacDisplayTopologySnapshot {
@@ -156,10 +216,27 @@ impl MacDisplayTopologySnapshot {
     fn new(generation: u64, candidate: MacDisplayTopologyCandidate) -> Self {
         debug_assert_ne!(generation, 0);
         let displays: Arc<[MacDisplay]> = Arc::from(candidate.displays.into_vec());
+        // Logical desktop origins have a single physical projection only when all displays
+        // share a backing scale. Publication also requires exact bounds on every display.
+        let desktop_scale = displays.first().and_then(|display| {
+            let scale = display.scale_factor();
+            displays
+                .iter()
+                .all(|display| display.scale_factor() == scale)
+                .then_some(scale)
+        });
+        let physical_displays = desktop_scale.and_then(|scale| {
+            displays
+                .iter()
+                .map(|display| display.physical_observation(generation, scale))
+                .collect()
+        });
         Self {
             generation,
             displays,
             primary_display_id: candidate.primary_display_id,
+            desktop_scale,
+            physical_displays,
         }
     }
 
@@ -168,7 +245,7 @@ impl MacDisplayTopologySnapshot {
     }
 
     pub(crate) fn platform_snapshot(&self) -> PlatformDisplaySnapshot {
-        PlatformDisplaySnapshot::try_new(
+        let snapshot = PlatformDisplaySnapshot::try_new(
             Some(self.generation),
             self.displays
                 .iter()
@@ -177,7 +254,25 @@ impl MacDisplayTopologySnapshot {
                 .collect(),
             Some(self.primary_display_id),
         )
-        .expect("validated macOS topology must project to a valid platform snapshot")
+        .expect("validated macOS topology must project to a valid platform snapshot");
+        match self.physical_displays() {
+            Some(displays) => snapshot
+                .with_physical_displays(displays.to_vec())
+                .expect("physical displays use the same validated topology"),
+            None => snapshot,
+        }
+    }
+
+    pub(super) fn physical_displays(&self) -> Option<&[PlatformPhysicalDisplayObservation]> {
+        self.physical_displays.as_deref()
+    }
+
+    pub(super) fn physical_display(
+        &self,
+        id: DisplayId,
+    ) -> Option<PlatformPhysicalDisplayObservation> {
+        self.display(id)?
+            .physical_observation(self.generation, self.desktop_scale?)
     }
 
     #[cfg(test)]
@@ -300,7 +395,7 @@ pub(crate) mod tests {
         MacDisplay, MacDisplayTopologyCandidate, MacDisplayTopologyFailure,
         MacDisplayTopologySnapshot, display_id_from_uuid, native::MacDisplayObservation,
     };
-    use open_gpui::{Bounds, PlatformDisplay, point, px, size};
+    use open_gpui::{Bounds, DevicePixels, PlatformDisplay, point, px, size};
     use smallvec::{SmallVec, smallvec};
     use uuid::Uuid;
 
@@ -420,6 +515,51 @@ pub(crate) mod tests {
             snapshot.display(secondary.id()).unwrap().bounds().origin.y,
             px(-1_080.0)
         );
+    }
+
+    #[test]
+    fn platform_snapshot_publishes_the_complete_retina_work_area_roster() {
+        let primary = display(1_u128 << 64, 0.0, 0.0, 2.0, 1_880.0);
+        let secondary = display(2_u128 << 64, -1_920.0, -1_080.0, 2.0, 1_920.0);
+        let topology = MacDisplayTopologySnapshot::new(7, candidate(primary, secondary));
+        let platform = topology.platform_snapshot();
+        let physical = platform.physical_displays().unwrap();
+        assert_eq!(physical.len(), 2);
+        let primary = physical
+            .iter()
+            .find(|row| row.display_id() == primary.id())
+            .unwrap();
+        let secondary = physical
+            .iter()
+            .find(|row| row.display_id() == secondary.id())
+            .unwrap();
+        assert_eq!(primary.topology_generation(), 7);
+        assert_eq!(
+            primary.visible_bounds().size,
+            size(DevicePixels(3_760), DevicePixels(2_080))
+        );
+        assert_eq!(
+            secondary.bounds().origin,
+            point(DevicePixels(-3_840), DevicePixels(-2_160))
+        );
+        assert_eq!(secondary.scale_factor(), 2.0);
+    }
+
+    #[test]
+    fn platform_snapshot_withholds_an_inexact_physical_roster() {
+        let primary = display(1_u128 << 64, 0.0, 0.0, 2.0, 1_880.0);
+        for (scale, width, primary_exact) in [(1.0, 1_920.0, false), (2.0, 1_880.25, true)] {
+            let secondary = display(2_u128 << 64, -1_920.0, 0.0, scale, width);
+            let topology = MacDisplayTopologySnapshot::new(7, candidate(primary, secondary));
+            let platform = topology.platform_snapshot();
+            assert_eq!(platform.displays().len(), 2);
+            assert!(platform.physical_displays().is_none());
+            assert_eq!(
+                topology.physical_display(primary.id()).is_some(),
+                primary_exact
+            );
+            assert!(topology.physical_display(secondary.id()).is_none());
+        }
     }
 
     #[test]

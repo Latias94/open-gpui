@@ -60,7 +60,7 @@ pub(super) fn layout() -> DockspaceLayout {
     .unwrap()
 }
 
-fn session() -> DockspaceSession {
+pub(super) fn session() -> DockspaceSession {
     DockspaceSession::from_layout(layout(), DockPolicy::default()).unwrap()
 }
 

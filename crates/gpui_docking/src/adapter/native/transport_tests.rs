@@ -527,13 +527,26 @@ impl Render for ObservedStartView {
 fn desktop_publication_commits_before_its_suffix_and_rejects_stale_pointer_topology(
     cx: &mut TestAppContext,
 ) {
-    use dockspace::runtime::HostWorkAreaToken;
+    use dockspace::runtime::{HostWorkAreaToken, NativeHostCapability};
     use open_gpui::{
         Bounds, DevicePixels, PlatformDisplaySnapshot, PlatformNativePointerPhysicalFrame,
         PlatformPhysicalDisplayObservation, PlatformWindowPhysicalGeometry, size,
     };
 
-    let (mut session, mut bridge, _, _) = cx.update(crate::adapter::native::tests::fixture);
+    let (mut session, mut bridge) = cx.update(|cx| {
+        assert!(cx.display_snapshot().physical_displays().is_none());
+        let capabilities = NativeBridge::gpui_capabilities(cx);
+        assert!(capabilities.supports(NativeHostCapability::WorkArea));
+        let mut session = crate::adapter::native::tests::session();
+        let bridge = NativeBridge::enable(
+            &mut session,
+            super::NativeTransport::new(|_| {}),
+            capabilities,
+            None,
+        )
+        .unwrap();
+        (session, bridge)
+    });
     for _ in 0..4 {
         cx.run_until_parked();
         commit_capture_transport(&mut session, &mut bridge);

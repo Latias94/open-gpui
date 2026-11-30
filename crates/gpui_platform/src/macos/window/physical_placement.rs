@@ -4,6 +4,8 @@ use open_gpui::{
     PlatformNativePointerPhysicalFrame, PlatformPhysicalDisplayObservation, WindowPlatformFacts,
 };
 
+use crate::macos::display::physical_bounds;
+
 #[derive(Default)]
 pub(super) struct MacWindowMutations {
     // The boolean records whether the prepared generation owns queued native work.
@@ -96,87 +98,6 @@ impl Drop for MacNativePointerPhysicalFrameScope {
     }
 }
 
-fn common_scale(mut scales: impl Iterator<Item = f32>) -> Option<f32> {
-    let scale = scales.next()?;
-    (scale.is_finite() && scale > 0.0 && scales.all(|other| other == scale)).then_some(scale)
-}
-
-fn topology_scale(topology: &MacDisplayTopologySnapshot) -> Option<f32> {
-    // The detached topology has logical desktop origins. A common scale proves a single
-    // physical desktop mapping; mixed backing scales need an explicit origin mapping.
-    common_scale(
-        topology
-            .platform_snapshot()
-            .displays()
-            .iter()
-            .map(|display| {
-                topology
-                    .display(display.id())
-                    .map(|display| display.scale_factor())
-                    .unwrap_or(f32::NAN)
-            }),
-    )
-}
-
-fn device_coordinate(value: f64) -> Option<DevicePixels> {
-    if !value.is_finite()
-        || value.fract() != 0.0
-        || value < i32::MIN as f64
-        || value > i32::MAX as f64
-    {
-        return None;
-    }
-    Some(DevicePixels(value as i32))
-}
-
-fn physical_bounds(left: f64, top: f64, right: f64, bottom: f64) -> Option<Bounds<DevicePixels>> {
-    let left = device_coordinate(left)?;
-    let top = device_coordinate(top)?;
-    let right = device_coordinate(right)?;
-    let bottom = device_coordinate(bottom)?;
-    let width = right.0.checked_sub(left.0)?;
-    let height = bottom.0.checked_sub(top.0)?;
-    if width < 0 || height < 0 {
-        return None;
-    }
-    Some(Bounds::new(
-        point(left, top),
-        size(DevicePixels(width), DevicePixels(height)),
-    ))
-}
-
-fn display_rect(bounds: Bounds<Pixels>, scale: f32) -> Option<Bounds<DevicePixels>> {
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-    let scale = f64::from(scale);
-    let left = f64::from(bounds.origin.x.as_f32()) * scale;
-    let top = f64::from(bounds.origin.y.as_f32()) * scale;
-    physical_bounds(
-        left,
-        top,
-        left + f64::from(bounds.size.width.as_f32()) * scale,
-        top + f64::from(bounds.size.height.as_f32()) * scale,
-    )
-}
-
-fn physical_display(
-    topology_generation: u64,
-    display: MacDisplay,
-    desktop_scale: f32,
-) -> Option<PlatformPhysicalDisplayObservation> {
-    if display.scale_factor() != desktop_scale {
-        return None;
-    }
-    PlatformPhysicalDisplayObservation::try_new(
-        topology_generation,
-        display.id(),
-        display_rect(display.bounds(), desktop_scale)?,
-        display_rect(display.visible_bounds(), desktop_scale)?,
-        desktop_scale,
-    )
-}
-
 fn native_to_physical(
     rect: NSRect,
     screen: NSRect,
@@ -239,8 +160,8 @@ pub(super) fn observe_geometry(
     outer: NSRect,
     client: NSRect,
 ) -> Option<PlatformWindowPhysicalGeometry> {
-    let display = physical_display(topology.generation(), display, topology_scale(topology)?)?;
-    geometry_for_display(screen, outer, client, display)
+    let physical = topology.physical_display(display.id())?;
+    geometry_for_display(screen, outer, client, physical)
 }
 
 fn geometry_for_display(
@@ -280,20 +201,7 @@ fn physical_display_at(
     topology: &MacDisplayTopologySnapshot,
     anchor: Point<DevicePixels>,
 ) -> Option<PlatformPhysicalDisplayObservation> {
-    let scale = topology_scale(topology)?;
-    let displays = topology.platform_snapshot();
-    let physical = displays
-        .displays()
-        .iter()
-        .map(|display| {
-            physical_display(
-                topology.generation(),
-                topology.display(display.id())?,
-                scale,
-            )
-        })
-        .collect::<Option<SmallVec<[_; 4]>>>()?;
-    unique_display_at(physical, anchor)
+    unique_display_at(topology.physical_displays()?.iter().copied(), anchor)
 }
 
 fn target_for_point(
@@ -758,12 +666,9 @@ mod tests {
     }
 
     fn display(id: u64, x: f32, y: f32, scale: f32) -> PlatformPhysicalDisplayObservation {
-        physical_display(
-            7,
-            crate::macos::display::tests::display(u128::from(id) << 64, x, y, scale, 1920.0),
-            scale,
-        )
-        .expect("the test display has integral physical bounds")
+        crate::macos::display::tests::display(u128::from(id) << 64, x, y, scale, 1920.0)
+            .physical_observation(7, scale)
+            .expect("the test display has integral physical bounds")
     }
 
     #[test]
@@ -834,27 +739,6 @@ mod tests {
             geometry_for_display(screen, rect(100.0, 200.0, 800.0, 599.0), client, display)
                 .is_none()
         );
-    }
-
-    #[test]
-    fn mixed_or_invalid_scales_cannot_prove_a_physical_desktop() {
-        assert_eq!(common_scale([2.0, 2.0].into_iter()), Some(2.0));
-        for scales in [
-            &[][..],
-            &[1.0, 2.0][..],
-            &[0.0][..],
-            &[-1.0][..],
-            &[f32::NAN][..],
-            &[f32::INFINITY][..],
-            &[2.0, f32::NAN][..],
-        ] {
-            assert_eq!(common_scale(scales.iter().copied()), None);
-        }
-        let retina = crate::macos::display::tests::display(1_u128 << 64, 0.0, 0.0, 2.0, 1920.0);
-        assert!(physical_display(7, retina, 1.0).is_none());
-        assert!(physical_display(0, retina, 2.0).is_none());
-        assert!(display_rect(retina.bounds(), f32::NAN).is_none());
-        assert!(display_rect(retina.bounds(), 0.0).is_none());
     }
 
     #[test]
@@ -1106,7 +990,10 @@ mod tests {
         let screen = rect(0.0, 0.0, 1920.0, 1080.0);
         let client = rect(-50.0, 480.0, 400.0, 300.0);
         let outer = rect(-50.0, 480.0, 400.0, 322.0);
-        let display = physical_display(initial.topology_generation, initial.display, 2.0).unwrap();
+        let display = initial
+            .display
+            .physical_observation(initial.topology_generation, 2.0)
+            .unwrap();
         let placed = MacWindowNativeObservation {
             bounds: appkit_content_rect_to_global_client_bounds(
                 client,
