@@ -79,7 +79,7 @@ pub struct PlatformFrameSubmission {
     completion: Rc<dyn Fn(PlatformFrameSubmission, PlatformWindowPresentOutcome) -> bool>,
     validity: Rc<RefCell<Option<FrameValidity>>>,
     #[cfg(feature = "profiler")]
-    settled_at: Rc<Cell<Option<Instant>>>,
+    present_timing: Rc<Cell<Option<(Instant, Instant)>>>,
 }
 
 impl PlatformFrameSubmission {
@@ -105,7 +105,7 @@ impl PlatformFrameSubmission {
             completion,
             validity: Rc::new(RefCell::new(None)),
             #[cfg(feature = "profiler")]
-            settled_at: Rc::new(Cell::new(None)),
+            present_timing: Rc::new(Cell::new(None)),
         }
     }
 
@@ -115,8 +115,10 @@ impl PlatformFrameSubmission {
     }
 
     #[cfg(feature = "profiler")]
-    pub(crate) fn settled_at(&self) -> Option<Instant> {
-        self.settled_at.get()
+    pub(crate) fn settled_timing(&self) -> Option<(Instant, Instant)> {
+        (self.status() != PlatformFrameSubmissionStatus::Pending)
+            .then_some(self.present_timing.get())
+            .flatten()
     }
 
     /// Returns the original Window's full identity, including its slot generation.
@@ -156,6 +158,25 @@ impl PlatformFrameSubmission {
         self.state.get()
     }
 
+    /// Measures a successful platform renderer call for this attempt when profiling is enabled.
+    /// The caller retains authority for settling its outcome. A deferred return leaves this
+    /// attempt's timing open for the native callback that actually submits it.
+    pub fn measure_present(
+        &self,
+        draw: impl FnOnce() -> PlatformWindowPresentOutcome,
+    ) -> PlatformWindowPresentOutcome {
+        #[cfg(feature = "profiler")]
+        let start = Instant::now();
+        let outcome = draw();
+        #[cfg(feature = "profiler")]
+        if outcome == PlatformWindowPresentOutcome::Submitted
+            && self.status() == PlatformFrameSubmissionStatus::Pending
+        {
+            self.present_timing.set(Some((start, Instant::now())));
+        }
+        outcome
+    }
+
     /// Settles this exact deferred attempt and invokes its original completion callback once.
     ///
     /// For [`PlatformWindowPresentOutcome::Submitted`], actual renderer submission must precede
@@ -189,7 +210,10 @@ impl PlatformFrameSubmission {
         }
         self.state.set(PlatformFrameSubmissionStatus::Cancelled);
         #[cfg(feature = "profiler")]
-        self.settled_at.set(Some(Instant::now()));
+        {
+            let at = Instant::now();
+            self.present_timing.set(Some((at, at)));
+        }
         let validity = self.validity.borrow_mut().take();
         drop(validity);
         true
@@ -223,7 +247,11 @@ impl PlatformFrameSubmission {
         };
         self.state.set(status);
         #[cfg(feature = "profiler")]
-        self.settled_at.set(Some(Instant::now()));
+        if status != PlatformFrameSubmissionStatus::Submitted || self.present_timing.get().is_none()
+        {
+            let at = Instant::now();
+            self.present_timing.set(Some((at, at)));
+        }
         let validity = self.validity.borrow_mut().take();
         drop(validity);
         true
@@ -249,6 +277,29 @@ mod tests {
 
     fn window_id() -> WindowId {
         SlotMap::<WindowId, ()>::with_key().insert(())
+    }
+
+    #[cfg(feature = "profiler")]
+    #[test]
+    fn measures_the_renderer_call_that_submits_the_original_attempt() {
+        use PlatformWindowPresentOutcome::{Deferred, Submitted};
+
+        let submission = PlatformFrameSubmission::new(window_id(), 7, 11, Rc::new(|_, _| true));
+        assert_eq!(submission.measure_present(|| Deferred), Deferred);
+        assert!(!submission.finish_without_callback(Deferred));
+        assert_eq!(submission.settled_timing(), None);
+
+        let before = Instant::now();
+        let mut inside = before;
+        let outcome = submission.measure_present(|| {
+            inside = Instant::now();
+            Submitted
+        });
+        let after = Instant::now();
+        assert_eq!(submission.settled_timing(), None);
+        assert!(submission.clone().complete(outcome));
+        let (start, end) = submission.settled_timing().unwrap();
+        assert!(before <= start && start <= inside && inside <= end && end <= after);
     }
 
     #[test]

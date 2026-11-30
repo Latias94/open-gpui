@@ -180,11 +180,11 @@ impl Window {
             self.scene_animation_interval = self.rendered_frame.scene.animation_frame_interval();
         }
         #[cfg(feature = "profiler")]
-        if let Some(at) = submission.settled_at() {
+        if let Some((start, end)) = submission.settled_timing() {
             self.window_profiler.record_present_outcome(
                 outcome,
-                at,
-                at,
+                start,
+                end,
                 self.active.get(),
                 !self.next_frame_callbacks.borrow().is_empty(),
             );

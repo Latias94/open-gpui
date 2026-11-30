@@ -79,7 +79,7 @@ pub(super) fn draw(
             FrameSource::DisplayLink(_) => None,
         };
         if !frames.as_ref().is_some_and(|frames| frames.is_attached()) {
-            let outcome = state.draw_scene(scene);
+            let outcome = submission.measure_present(|| state.draw_scene(scene));
             if outcome != PlatformWindowPresentOutcome::Deferred {
                 return outcome;
             }
@@ -117,7 +117,9 @@ pub(super) fn present(window_state: &Arc<Mutex<MacWindowState>>) {
         } else if pending.geometry != state.renderer_geometry {
             PlatformWindowPresentOutcome::RepaintRequired
         } else {
-            state.draw_scene(&pending.scene)
+            pending
+                .submission
+                .measure_present(|| state.draw_scene(&pending.scene))
         };
         if outcome == PlatformWindowPresentOutcome::Deferred {
             state.deferred_frame = Some(pending);
