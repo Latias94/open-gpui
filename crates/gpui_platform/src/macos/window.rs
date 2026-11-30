@@ -5646,7 +5646,15 @@ impl PlatformWindow for MacWindow {
         scene: &open_gpui::Scene,
         submission: &PlatformFrameSubmission,
     ) -> PlatformWindowPresentOutcome {
-        deferred_frame::draw(&self.0, scene, submission)
+        deferred_frame::draw(&self.0, scene, || Rc::new(scene.clone()), submission)
+    }
+
+    fn draw_shared_with_submission(
+        &self,
+        scene: &Rc<open_gpui::Scene>,
+        submission: &PlatformFrameSubmission,
+    ) -> PlatformWindowPresentOutcome {
+        deferred_frame::draw(&self.0, scene, || scene.clone(), submission)
     }
 
     fn schedule_frame(&self) {

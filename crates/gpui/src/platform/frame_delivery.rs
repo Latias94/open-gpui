@@ -10,6 +10,8 @@ use super::PlatformWindowPresentOutcome;
 use crate::WindowId;
 #[cfg(feature = "profiler")]
 use crate::scheduler::Instant;
+#[cfg(feature = "profiler")]
+use std::time::Duration;
 use std::{
     cell::{Cell, RefCell},
     fmt,
@@ -79,7 +81,14 @@ pub struct PlatformFrameSubmission {
     completion: Rc<dyn Fn(PlatformFrameSubmission, PlatformWindowPresentOutcome) -> bool>,
     validity: Rc<RefCell<Option<FrameValidity>>>,
     #[cfg(feature = "profiler")]
-    present_timing: Rc<Cell<Option<(Instant, Instant)>>>,
+    timing: Rc<Cell<FrameSubmissionTiming>>,
+}
+
+#[cfg(feature = "profiler")]
+#[derive(Clone, Copy, Default)]
+struct FrameSubmissionTiming {
+    renderer_call: Option<(Instant, Instant)>,
+    preparation: Duration,
 }
 
 impl PlatformFrameSubmission {
@@ -105,7 +114,7 @@ impl PlatformFrameSubmission {
             completion,
             validity: Rc::new(RefCell::new(None)),
             #[cfg(feature = "profiler")]
-            present_timing: Rc::new(Cell::new(None)),
+            timing: Rc::new(Cell::default()),
         }
     }
 
@@ -117,8 +126,23 @@ impl PlatformFrameSubmission {
     #[cfg(feature = "profiler")]
     pub(crate) fn settled_timing(&self) -> Option<(Instant, Instant)> {
         (self.status() != PlatformFrameSubmissionStatus::Pending)
-            .then_some(self.present_timing.get())
+            .then_some(self.timing.get().renderer_call)
             .flatten()
+    }
+
+    #[cfg(feature = "profiler")]
+    pub(crate) fn record_preparation_since(&self, start: Instant) {
+        let mut timing = self.timing.get();
+        let inline_render = timing
+            .renderer_call
+            .map_or(Duration::ZERO, |(start, end)| end.duration_since(start));
+        timing.preparation = start.elapsed().saturating_sub(inline_render);
+        self.timing.set(timing);
+    }
+
+    #[cfg(feature = "profiler")]
+    pub(crate) fn preparation_duration(&self) -> Duration {
+        self.timing.get().preparation
     }
 
     /// Returns the original Window's full identity, including its slot generation.
@@ -172,7 +196,9 @@ impl PlatformFrameSubmission {
         if outcome == PlatformWindowPresentOutcome::Submitted
             && self.status() == PlatformFrameSubmissionStatus::Pending
         {
-            self.present_timing.set(Some((start, Instant::now())));
+            let mut timing = self.timing.get();
+            timing.renderer_call = Some((start, Instant::now()));
+            self.timing.set(timing);
         }
         outcome
     }
@@ -212,7 +238,9 @@ impl PlatformFrameSubmission {
         #[cfg(feature = "profiler")]
         {
             let at = Instant::now();
-            self.present_timing.set(Some((at, at)));
+            let mut timing = self.timing.get();
+            timing.renderer_call = Some((at, at));
+            self.timing.set(timing);
         }
         let validity = self.validity.borrow_mut().take();
         drop(validity);
@@ -247,10 +275,14 @@ impl PlatformFrameSubmission {
         };
         self.state.set(status);
         #[cfg(feature = "profiler")]
-        if status != PlatformFrameSubmissionStatus::Submitted || self.present_timing.get().is_none()
         {
-            let at = Instant::now();
-            self.present_timing.set(Some((at, at)));
+            let mut timing = self.timing.get();
+            if status != PlatformFrameSubmissionStatus::Submitted || timing.renderer_call.is_none()
+            {
+                let at = Instant::now();
+                timing.renderer_call = Some((at, at));
+                self.timing.set(timing);
+            }
         }
         let validity = self.validity.borrow_mut().take();
         drop(validity);

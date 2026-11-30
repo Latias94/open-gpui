@@ -9,6 +9,7 @@ use crate::{
     Bounds, Corners, Edges, Hsla, Path, PathTiles, Pixels, PlatformAtlas, Point, Radians,
     ScaledPixels, Size, SubtreeTransformError, TimedTransformation,
     bounds_tree::BoundsTree,
+    collections::FxHashSet,
     geometry::{
         ClipStackSnapshot, ResolvedClip, ResolvedSubtreeTransform, SubtreeGeometryError,
         SubtreeGeometryValidity,
@@ -232,13 +233,14 @@ impl Scene {
         &self.clip_shapes
     }
 
-    pub(crate) fn valid_geometry_scopes(
-        &self,
-    ) -> impl Iterator<Item = SubtreeGeometryValidity> + '_ {
+    pub(crate) fn valid_geometry_scopes(&self) -> Vec<SubtreeGeometryValidity> {
+        let mut seen = FxHashSet::default();
         self.paint_operations
             .iter()
-            .filter_map(|operation| operation.validity.clone())
-            .filter(SubtreeGeometryValidity::is_valid)
+            .filter_map(|operation| operation.validity.as_ref())
+            .filter(|validity| seen.insert(validity.identity()) && validity.is_valid())
+            .cloned()
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -808,13 +810,26 @@ impl Scene {
         result
     }
 
-    pub fn finish(&mut self) {
-        if self.paint_operations.iter().any(|operation| {
+    fn has_invalid_geometry(&self) -> bool {
+        self.paint_operations.iter().any(|operation| {
             operation
                 .validity
                 .as_ref()
                 .is_some_and(|validity| !validity.is_valid())
-        }) {
+        })
+    }
+
+    /// An accepted scene is already sorted. Only invalidated geometry needs a new finish.
+    pub(crate) fn finish_if_geometry_invalidated(&mut self) -> bool {
+        let invalidated = self.has_invalid_geometry();
+        if invalidated {
+            self.finish();
+        }
+        invalidated
+    }
+
+    pub fn finish(&mut self) {
+        if self.has_invalid_geometry() {
             self.rebuild_render_state_from_journal();
         }
         let keys = &mut Vec::new();

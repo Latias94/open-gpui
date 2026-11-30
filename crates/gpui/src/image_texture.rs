@@ -59,6 +59,8 @@ struct ImageTextureInner {
 }
 
 impl ImageTexture {
+    pub(crate) const IMPORTED_SHADER_FLAG: u32 = 16;
+
     /// Creates a retained image from a backend's registered allocation.
     ///
     /// The backend must have registered the exact tile in `atlas` and retain the allocation
@@ -161,7 +163,8 @@ impl ImageTexture {
     }
 
     pub(crate) fn shader_flags(&self) -> u32 {
-        16 | u32::from(self.sampled_transfer() == ImageTextureTransfer::Linear)
+        Self::IMPORTED_SHADER_FLAG
+            | u32::from(self.sampled_transfer() == ImageTextureTransfer::Linear)
             | (u32::from(self.alpha() == ImageTextureAlpha::Premultiplied) << 1)
             | (u32::from(self.alpha() == ImageTextureAlpha::Opaque) << 2)
             | (u32::from(self.sampling() == ImageTextureSampling::Nearest) << 3)

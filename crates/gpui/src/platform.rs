@@ -6288,6 +6288,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> PlatformWindowPresentOutcome {
         self.draw(scene)
     }
+    /// Delivers an immutable retained scene that the backend can share with its pending attempt.
+    #[doc(hidden)]
+    fn draw_shared_with_submission(
+        &self,
+        scene: &Rc<Scene>,
+        submission: &PlatformFrameSubmission,
+    ) -> PlatformWindowPresentOutcome {
+        self.draw_with_submission(scene, submission)
+    }
     /// Requests a future frame callback when work is pending, including on a parked source.
     fn schedule_frame(&self) {}
     /// Returns native frame maintenance to execute after releasing the application borrow.

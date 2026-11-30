@@ -5,13 +5,28 @@ use crate::{PlatformFrameSubmission, PlatformFrameSubmissionStatus, Scene};
 
 pub(super) struct DeferredScenePresentation {
     submission: PlatformFrameSubmission,
-    scene: Scene,
-    lease: Rc<AtlasTextureLease>,
+    snapshot: Rc<RetainedSceneSnapshot>,
+    changes_raster: bool,
     physical_geometry: Option<crate::PlatformWindowPhysicalGeometry>,
     viewport_size: Size<Pixels>,
     scale_factor: f32,
     font_generation: usize,
+}
+
+pub(super) struct RetainedSceneSnapshot {
+    scene: Rc<Scene>,
+    lease: AtlasTextureLease,
     validities: Vec<SubtreeGeometryValidity>,
+}
+
+impl RetainedSceneSnapshot {
+    fn is_valid(&self) -> bool {
+        self.lease.validate().is_ok()
+            && self
+                .validities
+                .iter()
+                .all(SubtreeGeometryValidity::is_valid)
+    }
 }
 
 impl DeferredScenePresentation {
@@ -30,15 +45,18 @@ impl DeferredScenePresentation {
             && self.scale_factor == window.scale_factor
             && self.scale_factor == platform.scale_factor
             && self.font_generation == window.text_system().font_generation()
-            && self.lease.validate().is_ok()
-            && self
-                .validities
-                .iter()
-                .all(SubtreeGeometryValidity::is_valid)
+            && self.snapshot.is_valid()
     }
 }
 
 impl Window {
+    pub(super) fn platform_presentation_geometry_is_current(&self) -> bool {
+        let platform = self.platform_window.platform_facts();
+        self.platform_facts.physical_geometry == platform.physical_geometry
+            && self.viewport_size == platform.content_size
+            && self.scale_factor == platform.scale_factor
+    }
+
     pub(super) fn cancel_deferred_scene(&mut self) -> bool {
         let Some(presentation) = self.deferred_scene.take() else {
             return false;
@@ -87,24 +105,45 @@ impl Window {
         if !self.presentation_is_allowed() || self.rendered_frame.generation == 0 {
             return PlatformWindowPresentOutcome::Rejected;
         }
-        let mut scene = self.rendered_frame.scene.clone();
-        scene.finish();
-        let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
-        scene.advance_animations(elapsed);
-        let lease = match scene.retain_atlas_textures(self.sprite_atlas.clone()) {
-            Ok(lease) => Rc::new(lease),
-            Err(_) => {
-                return self.record_deferred_present_outcome(
-                    PlatformWindowPresentOutcome::RepaintRequired,
-                    cx,
-                );
+        #[cfg(feature = "profiler")]
+        let prepare_start = Instant::now();
+        let animated = self.has_scene_animations();
+        let (snapshot, changes_raster) = if let Some(snapshot) = self.retained_scene_snapshot.take()
+            && !animated
+            && snapshot.is_valid()
+        {
+            (snapshot, false)
+        } else {
+            let mut scene = self.rendered_frame.scene.clone();
+            let rebuilt = scene.finish_if_geometry_invalidated();
+            if animated {
+                let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
+                scene.advance_animations(elapsed);
             }
+            let lease = match scene.retain_atlas_textures(self.sprite_atlas.clone()) {
+                Ok(lease) => lease,
+                Err(_) => {
+                    return self.record_deferred_present_outcome(
+                        PlatformWindowPresentOutcome::RepaintRequired,
+                        None,
+                        None,
+                        cx,
+                    );
+                }
+            };
+            let validities = scene.valid_geometry_scopes();
+            (
+                Rc::new(RetainedSceneSnapshot {
+                    scene: Rc::new(scene),
+                    lease,
+                    validities,
+                }),
+                rebuilt || animated,
+            )
         };
-        let validities = scene.valid_geometry_scopes().collect::<Vec<_>>();
-        let submission_validities = validities.clone();
         let text_system = self.text_system.clone();
         let font_generation = text_system.font_generation();
-        let validity_lease = lease.clone();
+        let validity_snapshot = snapshot.clone();
         let app = cx.to_async();
         self.next_candidate_frame_attempt_id = self
             .next_candidate_frame_attempt_id
@@ -119,26 +158,24 @@ impl Window {
             }),
         )
         .with_validity(Rc::new(move || {
-            text_system.font_generation() == font_generation
-                && validity_lease.validate().is_ok()
-                && submission_validities
-                    .iter()
-                    .all(SubtreeGeometryValidity::is_valid)
+            text_system.font_generation() == font_generation && validity_snapshot.is_valid()
         }));
+        let scene = snapshot.scene.clone();
         self.deferred_scene = Some(DeferredScenePresentation {
             submission: submission.clone(),
-            scene,
-            lease,
+            snapshot,
+            changes_raster,
             physical_geometry: self.platform_facts.physical_geometry,
             viewport_size: self.viewport_size,
             scale_factor: self.scale_factor,
             font_generation,
-            validities,
         });
         self.retained_presentation_requested = false;
         let outcome = self
             .platform_window
-            .draw_with_submission(&self.deferred_scene.as_ref().unwrap().scene, &submission);
+            .draw_shared_with_submission(&scene, &submission);
+        #[cfg(feature = "profiler")]
+        submission.record_preparation_since(prepare_start);
         submission.finish_without_callback(outcome);
         self.needs_present.set(false);
         if outcome != PlatformWindowPresentOutcome::Deferred {
@@ -175,9 +212,15 @@ impl Window {
         }
         let pending = self.deferred_scene.take().unwrap();
         if outcome == PlatformWindowPresentOutcome::Submitted {
-            // This updates only the exact accepted scene's raster sample, not semantic output.
-            self.rendered_frame.scene = pending.scene;
-            self.scene_animation_interval = self.rendered_frame.scene.animation_frame_interval();
+            if pending.changes_raster {
+                // Apply only the raster state sampled by this exact attempt.
+                self.rendered_frame.scene = pending.snapshot.scene.as_ref().clone();
+                self.scene_animation_interval =
+                    self.rendered_frame.scene.animation_frame_interval();
+            }
+            if !self.has_scene_animations() {
+                self.retained_scene_snapshot = Some(pending.snapshot);
+            }
         }
         #[cfg(feature = "profiler")]
         if let Some((start, end)) = submission.settled_timing() {
@@ -189,7 +232,7 @@ impl Window {
                 !self.next_frame_callbacks.borrow().is_empty(),
             );
         }
-        self.record_deferred_present_outcome(outcome, cx);
+        self.record_deferred_present_outcome(outcome, Some(submission), None, cx);
         if outcome == PlatformWindowPresentOutcome::Rejected {
             self.refresh();
         }

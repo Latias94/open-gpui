@@ -4,7 +4,7 @@ use super::*;
 use open_gpui::{PlatformFrameSubmissionStatus, Scene};
 
 pub(super) struct MacDeferredFrame {
-    scene: Scene,
+    scene: Rc<Scene>,
     submission: PlatformFrameSubmission,
     geometry: MacRendererGeometry,
 }
@@ -46,6 +46,7 @@ impl MacWindowState {
 pub(super) fn draw(
     window_state: &Arc<Mutex<MacWindowState>>,
     scene: &Scene,
+    retain_scene: impl FnOnce() -> Rc<Scene>,
     submission: &PlatformFrameSubmission,
 ) -> PlatformWindowPresentOutcome {
     // Validation can complete an invalid token through ingress, so it must run without the lock.
@@ -85,7 +86,7 @@ pub(super) fn draw(
             }
         }
         state.deferred_frame = Some(MacDeferredFrame {
-            scene: scene.clone(),
+            scene: retain_scene(),
             submission: submission.clone(),
             geometry: state.renderer_geometry,
         });

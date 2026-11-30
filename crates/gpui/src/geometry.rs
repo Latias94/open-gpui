@@ -4960,6 +4960,10 @@ struct SubtreeGeometryValidityState {
 }
 
 impl SubtreeGeometryValidity {
+    pub(crate) fn identity(&self) -> *const () {
+        Rc::as_ptr(&self.0).cast()
+    }
+
     pub(crate) fn new(parent: Option<Self>) -> Self {
         Self(Rc::new(SubtreeGeometryValidityState {
             parents: parent.into_iter().collect(),

@@ -1,7 +1,106 @@
-use super::{PrimitiveRasterSnap, Window};
-use crate::{Bounds, Corners, ImageTexture, Pixels, PolychromeSprite};
+use super::{PrimitiveRasterSnap, Window, retain_first_window_cleanup_panic};
+use crate::{
+    App, AtlasTile, Bounds, Corners, ImageTexture, Pixels, PolychromeSprite, Scene, Subscription,
+};
+use smallvec::SmallVec;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+pub(super) type ImagePresentationObserver =
+    Box<dyn FnMut(ImagePresentation, Option<u64>, &SubmittedImages, &mut Window, &mut App) -> bool>;
+
+pub(super) type SubmittedImages = SmallVec<[(AtlasTile, u32); 1]>;
+
+pub(super) fn submitted_images(scene: &Scene) -> SubmittedImages {
+    scene
+        .polychrome_sprites
+        .iter()
+        .filter(|sprite| sprite.pad & ImageTexture::IMPORTED_SHADER_FLAG != 0)
+        .map(|sprite| (sprite.tile, sprite.pad))
+        .collect()
+}
+
+/// The successful window submission that sampled an imported image.
+#[derive(Clone, Copy, Debug)]
+pub struct ImagePresentation {
+    /// The accepted scene revision sampled by the renderer.
+    pub frame_revision: u64,
+    /// The window's submission count at this presentation.
+    pub submission_count: u64,
+    /// Time staging the deferred submission outside the draw and renderer calls.
+    #[cfg(feature = "profiler")]
+    pub deferred_preparation: std::time::Duration,
+}
 
 impl Window {
+    /// Observes the first successful renderer submission of this image after registration.
+    ///
+    /// Register after updating the backing or importing the image, then request presentation.
+    /// An already prepared deferred attempt cannot acknowledge the change. The submitted scene
+    /// must include this exact image registration. Dropping the subscription cancels the callback.
+    pub fn on_next_image_presentation(
+        &mut self,
+        image: &ImageTexture,
+        callback: impl FnOnce(ImagePresentation, &mut Window, &mut App) + 'static,
+    ) -> Subscription {
+        let after_attempt = self.next_candidate_frame_attempt_id;
+        let after_submission = self.present_submission_count();
+        let image = image.clone();
+        let mut callback = Some(callback);
+        let (subscription, activate) = self.image_presentation_observers.insert(
+            (),
+            Box::new(move |receipt, attempt, images, window, cx| {
+                if !image.belongs_to(&window.sprite_atlas) || image.validate().is_err() {
+                    return false;
+                }
+                if receipt.submission_count <= after_submission {
+                    return true;
+                }
+                if attempt.is_some_and(|attempt| attempt <= after_attempt) {
+                    // An older candidate can consume the request when it reaches the renderer.
+                    window.retained_presentation_requested = true;
+                    return true;
+                }
+                let included = images.contains(&(image.tile(), image.shader_flags()));
+                if included && let Some(callback) = callback.take() {
+                    callback(receipt, window, cx);
+                }
+                !included
+            }),
+        );
+        activate();
+        subscription
+    }
+
+    pub(super) fn notify_image_presentations(
+        &mut self,
+        receipt: ImagePresentation,
+        attempt: Option<u64>,
+        images: &SubmittedImages,
+        cx: &mut App,
+    ) {
+        let mut first_panic = None;
+        self.image_presentation_observers
+            .clone()
+            .retain(&(), |observer| {
+                match catch_unwind(AssertUnwindSafe(|| {
+                    observer(receipt, attempt, images, self, cx)
+                })) {
+                    Ok(keep) => keep,
+                    Err(panic) => {
+                        retain_first_window_cleanup_panic(
+                            &mut first_panic,
+                            Err(panic),
+                            "image presentation observer",
+                        );
+                        false
+                    }
+                }
+            });
+        if let Some(panic) = first_panic {
+            cx.defer(move |_| resume_unwind(panic));
+        }
+    }
+
     /// Paints a renderer-local retained texture in ordinary GPUI painter order.
     ///
     /// The complete selected texel region fills `bounds`. Current opacity, rounded corners,
@@ -78,11 +177,17 @@ impl Window {
 mod tests {
     use super::*;
     use crate::{
-        DevicePixels, HeadlessAtlas, ImageId, ImageTextureAlpha, ImageTextureSampling,
-        ImageTextureTransfer, PlatformAtlas, Point, Primitive, PrimitiveBatch, RenderImageParams,
-        Styled as _, TestAppContext, canvas, fill, point, px, red, size,
+        AnyWindowHandle, AppContext as _, Context, DevicePixels, HeadlessAtlas, ImageId,
+        ImageTextureAlpha, ImageTextureSampling, ImageTextureTransfer, IntoElement, PlatformAtlas,
+        PlatformFrameDeliveryMode, PlatformWindowPresentOutcome, Point, Primitive, PrimitiveBatch,
+        Render, RenderImageParams, Styled as _, TestAppContext, canvas, fill, point, px, red, size,
     };
-    use std::{borrow::Cow, sync::Arc};
+    use std::{
+        borrow::Cow,
+        cell::{Cell, RefCell},
+        rc::Rc,
+        sync::Arc,
+    };
 
     fn image(
         atlas: Arc<dyn PlatformAtlas>,
@@ -107,6 +212,128 @@ mod tests {
             .unwrap()
             .unwrap();
         ImageTexture::from_atlas(atlas, tile, transfer, alpha, sampling, Arc::new(())).unwrap()
+    }
+
+    struct ImportedImageRoot(Rc<RefCell<Option<ImageTexture>>>);
+
+    impl Render for ImportedImageRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let texture = self.0.borrow().clone();
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    window.paint_quad(fill(bounds, red()));
+                    if let Some(texture) = texture {
+                        window
+                            .paint_image_texture(bounds, Default::default(), &texture)
+                            .unwrap();
+                    }
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[open_gpui::test]
+    fn image_presentation_waits_for_a_new_attempt_that_contains_the_image(cx: &mut TestAppContext) {
+        let visible = Rc::new(RefCell::new(None));
+        cx.defer_next_window_frame_requests();
+        let handle: AnyWindowHandle = cx
+            .add_window({
+                let visible = visible.clone();
+                move |_, _| ImportedImageRoot(visible)
+            })
+            .into();
+        let platform = cx.test_window(handle);
+        let texture = cx
+            .update_window(handle, |_, window, cx| {
+                window.active.set(true);
+                let texture = image(
+                    window.sprite_atlas.clone(),
+                    ImageTextureTransfer::Srgb,
+                    ImageTextureAlpha::Straight,
+                    ImageTextureSampling::Linear,
+                );
+                *visible.borrow_mut() = Some(texture.clone());
+                window.draw(cx).clear(cx);
+                texture
+            })
+            .unwrap();
+        let drive = |cx: &TestAppContext| {
+            assert!(platform.simulate_scheduled_frame());
+            cx.run_until_parked();
+        };
+        drive(cx);
+        drive(cx);
+        platform.set_frame_delivery_mode(PlatformFrameDeliveryMode::Deferred);
+        cx.update_window(handle, |_, window, cx| {
+            window.request_presentation_after_update(cx)
+        })
+        .unwrap();
+        let old = platform.pending_frame_submission().unwrap();
+        let receipts = Rc::new(Cell::new(0));
+        let _subscription = cx
+            .update_window(handle, |_, window, cx| {
+                let receipts = receipts.clone();
+                let watch = window.on_next_image_presentation(&texture, move |receipt, _, _| {
+                    receipts.set(receipt.submission_count);
+                });
+                window.request_presentation_after_update(cx);
+                watch
+            })
+            .unwrap();
+        *visible.borrow_mut() = None;
+        cx.update_window(handle, |_, window, _| window.refresh())
+            .unwrap();
+        assert!(old.complete(PlatformWindowPresentOutcome::Submitted));
+        cx.run_until_parked();
+        assert_eq!(receipts.get(), 0);
+        drive(cx);
+        let without_image = platform.pending_frame_submission().unwrap();
+        assert!(without_image.complete(PlatformWindowPresentOutcome::Submitted));
+        cx.run_until_parked();
+        assert_eq!(receipts.get(), 0);
+        *visible.borrow_mut() = Some(texture.clone());
+        cx.update_window(handle, |_, window, _| window.refresh())
+            .unwrap();
+        drive(cx);
+        let expected = platform.pending_frame_submission().unwrap();
+        assert!(expected.complete(PlatformWindowPresentOutcome::Submitted));
+        cx.run_until_parked();
+        let actual = cx
+            .update_window(handle, |_, window, _| window.present_submission_count())
+            .unwrap();
+        assert_eq!(receipts.get(), actual);
+
+        platform.set_frame_delivery_mode(PlatformFrameDeliveryMode::Synchronous);
+        let second_receipt = Rc::new(Cell::new(0));
+        let _subscriptions = cx
+            .update_window(handle, |_, window, _| {
+                let second = image(
+                    window.sprite_atlas.clone(),
+                    ImageTextureTransfer::Srgb,
+                    ImageTextureAlpha::Straight,
+                    ImageTextureSampling::Nearest,
+                );
+                let replacement = second.clone();
+                let first =
+                    window.on_next_image_presentation(&texture, move |receipt, window, cx| {
+                        assert_eq!(receipt.submission_count, actual + 1);
+                        *visible.borrow_mut() = Some(replacement);
+                        window.draw(cx).clear(cx);
+                    });
+                let observed = second_receipt.clone();
+                let second = window.on_next_image_presentation(&second, move |receipt, _, _| {
+                    observed.set(receipt.submission_count);
+                });
+                window.request_retained_presentation();
+                (first, second)
+            })
+            .unwrap();
+        drive(cx);
+        assert_eq!(second_receipt.get(), 0);
+        drive(cx);
+        assert_eq!(second_receipt.get(), actual + 2);
     }
 
     #[open_gpui::test]

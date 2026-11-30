@@ -25,9 +25,9 @@ use crate::{
     KeyBinding, KeyContext, KeyDownEvent, KeyEvent, KeyUpEvent, Keystroke, KeystrokeEvent,
     LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseEvent, MouseMoveEvent,
     MouseUpEvent, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameDeliveryMode, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
-    PlatformWindow, PlatformWindowCapabilities, PlatformWindowCommand, PlatformWindowDispatch,
-    PlatformWindowInteractionQuiescence, PlatformWindowMutationObservation,
+    PlatformFrameDeliveryMode, PlatformFrameSignal, PlatformFrameSubmission, PlatformInput,
+    PlatformInputHandler, PlatformWindow, PlatformWindowCapabilities, PlatformWindowCommand,
+    PlatformWindowDispatch, PlatformWindowInteractionQuiescence, PlatformWindowMutationObservation,
     PlatformWindowMutationTerminal, PlatformWindowMutationUnobservedTerminal,
     PlatformWindowPresentOutcome, PlatformWindowProfile, Point, PointerCancelEvent,
     PointerCancelReason, PolychromeSprite, PreparedPlatformPresentationShutdown, Primitive,
@@ -121,6 +121,7 @@ mod frame_signal_tests;
 #[cfg(test)]
 mod hitbox_registration_tests;
 mod imported_image;
+pub use imported_image::ImagePresentation;
 mod input_dispatch;
 #[cfg(test)]
 mod input_preference_tests;
@@ -1731,6 +1732,7 @@ pub struct Window {
     candidate_frame_transaction: Option<CandidateFrameTransaction>,
     deferred_candidate: Option<DeferredCandidateFrame>,
     deferred_scene: Option<deferred_scene::DeferredScenePresentation>,
+    retained_scene_snapshot: Option<Rc<deferred_scene::RetainedSceneSnapshot>>,
     candidate_atlas_lease_failure: Option<AtlasTextureLeaseError>,
     last_atlas_frame_rejection: Option<AtlasFrameRejection>,
     candidate_pending_input_clear: bool,
@@ -1758,6 +1760,7 @@ pub struct Window {
     requested_animation_views: Rc<RefCell<FxHashSet<EntityId>>>,
     hover_style_hitboxes: RefCell<(u64, FxHashSet<HitboxId>)>,
     exact_frame_submission_present_callbacks: Vec<ExactFrameSubmissionPresentCallback>,
+    image_presentation_observers: SubscriberSet<(), imported_image::ImagePresentationObserver>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     key_down_interceptors: SubscriberSet<(), AnyWindowKeyDownInterceptor>,
@@ -1790,6 +1793,7 @@ pub struct Window {
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
     retained_presentation_requested: bool,
+    last_early_presentation_update: Option<u64>,
     /// The accepted scene's animation demand; candidates publish it only when accepted.
     scene_animation_interval: Option<Duration>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
@@ -2988,6 +2992,7 @@ impl Window {
             candidate_frame_transaction: None,
             deferred_candidate: None,
             deferred_scene: None,
+            retained_scene_snapshot: None,
             candidate_atlas_lease_failure: None,
             last_atlas_frame_rejection: None,
             candidate_pending_input_clear: false,
@@ -3002,6 +3007,7 @@ impl Window {
             requested_animation_views: Default::default(),
             hover_style_hitboxes: Default::default(),
             exact_frame_submission_present_callbacks: Vec::new(),
+            image_presentation_observers: SubscriberSet::new(),
             next_hitbox_id: HitboxId(0),
             next_pointer_capture_id: PointerCaptureId(0),
             next_portal_anchor_id: PortalAnchorId::default(),
@@ -3045,6 +3051,7 @@ impl Window {
             hovered,
             needs_present,
             retained_presentation_requested: false,
+            last_early_presentation_update: None,
             scene_animation_interval: None,
             input_rate_tracker,
             frame_pacer: FramePacer::default(),
@@ -3135,6 +3142,7 @@ impl Window {
 
     pub(crate) fn claim_presentation_shutdown(&mut self) -> PreparedPlatformPresentationShutdown {
         self.cancel_deferred_scene();
+        self.retained_scene_snapshot = None;
         self.cancel_deferred_submission();
         self.settle_logical_window_terminal();
         if self.presentation_shutdown.is_none() {
@@ -4455,6 +4463,38 @@ impl Window {
     pub fn request_retained_presentation(&mut self) {
         if self.rendered_frame.generation != 0 && self.presentation_is_allowed() {
             self.retained_presentation_requested = true;
+            self.schedule_pending_frame();
+        }
+    }
+
+    /// Requests presentation after an asynchronous producer publishes an image.
+    /// A deferred window can prepare its next scene immediately after the update's effects,
+    /// so the next native display callback can submit it. Other windows use the frame scheduler.
+    pub fn request_presentation_after_update(&mut self, cx: &mut App) {
+        if self.rendered_frame.generation == 0 || !self.presentation_is_allowed() {
+            return;
+        }
+        self.retained_presentation_requested = true;
+        if self.platform_window.frame_delivery_mode() == PlatformFrameDeliveryMode::Deferred {
+            self.defer(cx, |window, cx| {
+                let update = cx.current_update_generation();
+                if window.retained_presentation_requested
+                    && window.presentation_is_allowed()
+                    && window.deferred_scene.is_none()
+                    && window.deferred_candidate.is_none()
+                    && !window.fresh_initial_presentation_is_pending()
+                    && !window.renderer_repaint_is_pending()
+                    && window.next_frame_callbacks.borrow().is_empty()
+                    && window.last_early_presentation_update != Some(update)
+                    && window.platform_presentation_geometry_is_current()
+                {
+                    window.last_early_presentation_update = Some(update);
+                    window.drive_frame_request(RequestFrameOptions::default(), cx);
+                } else {
+                    window.schedule_pending_frame();
+                }
+            });
+        } else {
             self.schedule_pending_frame();
         }
     }
@@ -7870,7 +7910,7 @@ impl Window {
         let force_before = request_frame_options.force_render || self.deferred_force_render;
         let accepted_before = self.presentation_state.frame_accepted_generation;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.native_frame_requested_inner(request_frame_options, cx);
+            self.drive_frame_request(request_frame_options, cx);
         }));
         #[cfg(feature = "profiler")]
         self.window_profiler.record_frame_signal(None);
@@ -7929,11 +7969,7 @@ impl Window {
         self.scene_animation_interval = self.rendered_frame.scene.animation_frame_interval();
     }
 
-    fn native_frame_requested_inner(
-        &mut self,
-        request_frame_options: RequestFrameOptions,
-        cx: &mut App,
-    ) {
+    fn drive_frame_request(&mut self, request_frame_options: RequestFrameOptions, cx: &mut App) {
         self.cancel_deferred_candidate_if_stale(cx);
         self.cancel_deferred_scene_if_stale();
         if self.deferred_scene.is_some() {
@@ -8352,6 +8388,7 @@ impl Window {
         self.retained_view_replay_failed = false;
         self.replayed_font_generation = None;
         self.cancel_deferred_scene();
+        self.retained_scene_snapshot = None;
         let _access_frame = cx.entities.frame_access_scope();
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
@@ -9092,16 +9129,19 @@ impl Window {
             self.active.get(),
             !self.next_frame_callbacks.borrow().is_empty(),
         );
-        self.record_deferred_present_outcome(outcome, cx)
+        self.record_deferred_present_outcome(outcome, None, None, cx)
     }
 
     fn record_deferred_present_outcome(
         &mut self,
         outcome: PlatformWindowPresentOutcome,
+        deferred_submission: Option<&PlatformFrameSubmission>,
+        images: Option<imported_image::SubmittedImages>,
         cx: &mut App,
     ) -> PlatformWindowPresentOutcome {
         let generation = self.rendered_frame.generation;
         let non_empty = self.rendered_frame.scene.has_primitives();
+        let mut image_presentation = None;
         self.presentation_state.latest_present_attempt = Some(WindowPresentAttemptFacts {
             generation,
             outcome,
@@ -9144,6 +9184,20 @@ impl Window {
                 .presentation_state
                 .present_submission_count
                 .saturating_add(1);
+            image_presentation = Some((
+                ImagePresentation {
+                    frame_revision: generation,
+                    submission_count: self.present_submission_count(),
+                    #[cfg(feature = "profiler")]
+                    deferred_preparation: deferred_submission.map_or(
+                        Duration::ZERO,
+                        PlatformFrameSubmission::preparation_duration,
+                    ),
+                },
+                images.unwrap_or_else(|| {
+                    imported_image::submitted_images(&self.rendered_frame.scene)
+                }),
+            ));
             if self.record_exact_frame_submission_present_outcome(generation, outcome, cx)
                 == WindowProvisionalSemanticsPresentTransition::Invalidated
             {
@@ -9207,6 +9261,10 @@ impl Window {
             );
         }
         profiling::finish_frame!();
+        if let Some((receipt, images)) = image_presentation {
+            let attempt = deferred_submission.map(PlatformFrameSubmission::attempt_id);
+            self.notify_image_presentations(receipt, attempt, &images, cx);
+        }
         outcome
     }
 
@@ -13671,7 +13729,7 @@ impl Window {
         self.next_frame.window_control_hitboxes.push((area, hitbox));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         self.invalidator.debug_assert_paint_or_prepaint();
         let layout_bounds = bounds;
@@ -13688,7 +13746,7 @@ impl Window {
         ));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn record_debug_focus(&mut self, selector: String, focus_id: FocusId) {
         self.invalidator.debug_assert_paint_or_prepaint();
         if !self.subtree_presentation().is_interactive() {

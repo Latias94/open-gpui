@@ -284,6 +284,8 @@ impl Window {
         };
         let submission = candidate.submission.clone();
         if !candidate.delivered {
+            #[cfg(feature = "profiler")]
+            let prepare_start = crate::scheduler::Instant::now();
             candidate.delivered = true;
             self.retained_presentation_requested = false;
             let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
@@ -291,6 +293,8 @@ impl Window {
             let outcome = self
                 .platform_window
                 .draw_with_submission(&self.next_frame.scene, &submission);
+            #[cfg(feature = "profiler")]
+            submission.record_preparation_since(prepare_start);
             submission.finish_without_callback(outcome);
             #[cfg(feature = "profiler")]
             if outcome == PlatformWindowPresentOutcome::Deferred
@@ -393,6 +397,7 @@ impl Window {
             return false;
         }
         let mut candidate = self.deferred_candidate.take().unwrap();
+        let submitted_images = super::imported_image::submitted_images(&self.next_frame.scene);
         #[cfg(feature = "profiler")]
         if let Some((timing, update_count, _)) = candidate.draw_timing.take() {
             let duration = self
@@ -458,7 +463,12 @@ impl Window {
                             !self.next_frame_callbacks.borrow().is_empty(),
                         );
                     }
-                    self.record_deferred_present_outcome(outcome, cx);
+                    self.record_deferred_present_outcome(
+                        outcome,
+                        Some(submission),
+                        Some(submitted_images),
+                        cx,
+                    );
                     self.advance_initial_presentation(cx);
                 }
                 if dirty

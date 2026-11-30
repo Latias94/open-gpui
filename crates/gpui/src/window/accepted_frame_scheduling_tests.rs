@@ -297,6 +297,50 @@ fn retained_presentation_coalesces_and_survives_a_pending_deferred_delivery(
 }
 
 #[crate::test]
+fn ready_image_update_stages_the_current_scene_after_effects(cx: &mut TestAppContext) {
+    let (handle, platform, controls) = open_parked_window(cx);
+    let renders = controls.renders.get();
+    platform.set_frame_delivery_mode(PlatformFrameDeliveryMode::Deferred);
+    let generation = cx
+        .update_window(handle, |_, window, app| {
+            window.request_presentation_after_update(app);
+            window.rendered_frame_revision()
+        })
+        .unwrap();
+    let retained = platform.pending_frame_submission().unwrap();
+    assert_eq!(retained.frame_generation(), generation);
+    assert_eq!(controls.renders.get(), renders);
+    assert!(retained.complete(PlatformWindowPresentOutcome::Submitted));
+    cx.run_until_parked();
+
+    let callbacks = Rc::new(Cell::new(0));
+    cx.update_window(handle, |_, window, app| {
+        window.request_presentation_after_update(app);
+        let callbacks = callbacks.clone();
+        window.on_next_frame(move |window, _| {
+            callbacks.set(callbacks.get() + 1);
+            window.refresh();
+        });
+    })
+    .unwrap();
+    assert!(platform.pending_frame_submission().is_none());
+    assert_eq!(callbacks.get(), 0);
+    deliver_scheduled_frame(cx, &platform);
+    let fresh = platform.pending_frame_submission().unwrap();
+    assert!(fresh.attempt_id() > retained.attempt_id());
+    assert!(fresh.frame_generation() > generation);
+    assert_eq!(controls.renders.get(), renders + 1);
+    assert_eq!(callbacks.get(), 1);
+    assert!(fresh.complete(PlatformWindowPresentOutcome::Submitted));
+    cx.run_until_parked();
+    if platform.frame_scheduled() {
+        deliver_scheduled_frame(cx, &platform);
+    }
+    assert!(!platform.frame_scheduled());
+    assert_eq!(controls.renders.get(), renders + 1);
+}
+
+#[crate::test]
 fn accepted_publication_unwind_retries_the_same_scheduled_frame_then_parks(
     cx: &mut TestAppContext,
 ) {
